@@ -300,4 +300,105 @@ describe("VsCodeLmHandler", () => {
 			await expect(promise).rejects.toThrow("VSCode LM completion error: Completion failed")
 		})
 	})
+
+	describe("countTokens", () => {
+		beforeEach(() => {
+			const mockModel = { ...mockLanguageModelChat }
+			;(vscode.lm.selectChatModels as Mock).mockResolvedValueOnce([mockModel])
+			handler["client"] = mockLanguageModelChat
+			// Initialize the cancellation token for token counting
+			handler["currentRequestCancellation"] = new vscode.CancellationTokenSource()
+		})
+
+		it("should count tokens for text content", async () => {
+			mockLanguageModelChat.countTokens.mockResolvedValueOnce(42)
+
+			const content = [{ type: "text" as const, text: "Hello, world!" }]
+			const result = await handler.countTokens(content)
+
+			expect(result).toBe(42)
+			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith("Hello, world!", expect.any(Object))
+		})
+
+		it("should handle image content with placeholder", async () => {
+			mockLanguageModelChat.countTokens.mockResolvedValueOnce(10)
+
+			const content = [
+				{ type: "text" as const, text: "Check this out: " },
+				{
+					type: "image" as const,
+					source: { type: "base64" as const, media_type: "image/png" as const, data: "base64data" },
+				},
+			]
+			const result = await handler.countTokens(content)
+
+			expect(result).toBe(10)
+			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith(
+				"Check this out: [IMAGE]",
+				expect.any(Object),
+			)
+		})
+
+		it("should handle empty content", async () => {
+			const result = await handler.countTokens([])
+			expect(result).toBe(0)
+			expect(mockLanguageModelChat.countTokens).not.toHaveBeenCalled()
+		})
+
+		it("should handle API errors gracefully", async () => {
+			mockLanguageModelChat.countTokens.mockRejectedValueOnce(new Error("API Error"))
+
+			const content = [{ type: "text" as const, text: "Test content" }]
+			const result = await handler.countTokens(content)
+
+			expect(result).toBe(0)
+		})
+
+		it("should handle API errors and fallback gracefully", async () => {
+			// Test that when countTokens fails with a message object, it falls back to string extraction
+			const content = [{ type: "text" as const, text: "Test content" }]
+
+			// Simulate the scenario where the new API expects different format
+			let callCount = 0
+			mockLanguageModelChat.countTokens.mockImplementation(async (input) => {
+				callCount++
+				// First call with string succeeds
+				if (typeof input === "string") {
+					return 42
+				}
+				// Calls with message objects fail (simulating API change)
+				throw new Error("Invalid message format - expected LanguageModelChatMessage2")
+			})
+
+			const result = await handler.countTokens(content)
+
+			// Should successfully count tokens despite API changes
+			expect(result).toBe(42)
+			expect(mockLanguageModelChat.countTokens).toHaveBeenCalledWith("Test content", expect.any(Object))
+		})
+
+		it("should handle batch token counting with fallback", async () => {
+			// Mock the internal countTokens to simulate batch counting failure then individual success
+			const originalInternalCountTokens = handler["internalCountTokens"].bind(handler)
+			let callCount = 0
+
+			handler["internalCountTokens"] = vi.fn().mockImplementation(async (input) => {
+				callCount++
+				if (callCount === 1 && Array.isArray(input)) {
+					// First call with array fails
+					return 0
+				}
+				// Subsequent calls succeed
+				return callCount === 2 ? 15 : 10 // system: 15, message: 10
+			})
+
+			const systemPrompt = "You are a helpful assistant"
+			const messages = [vscode.LanguageModelChatMessage.User("Hello")]
+
+			const result = await handler["calculateTotalInputTokens"](systemPrompt, messages)
+
+			expect(result).toBe(25) // 15 + 10
+			expect(handler["internalCountTokens"]).toHaveBeenCalledTimes(3) // batch + system + message
+		})
+	})
 })

@@ -231,7 +231,35 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 					console.debug("Roo Code <Language Model API>: Empty chat message content")
 					return 0
 				}
-				tokenCount = await this.client.countTokens(text, this.currentRequestCancellation.token)
+
+				// VS Code's updated API expects LanguageModelChatMessage2 format
+				// Try the new API first, fall back to old API if it fails
+				try {
+					// Attempt to use the message directly (new API)
+					tokenCount = await this.client.countTokens(text, this.currentRequestCancellation.token)
+				} catch (apiError) {
+					// If the new API fails, try converting to string format
+					console.debug("Roo Code <Language Model API>: Falling back to string-based token counting")
+
+					// Extract text content from the message
+					let textContent = ""
+					if (Array.isArray(text.content)) {
+						for (const part of text.content) {
+							if (part && typeof part === "object" && "value" in part && typeof part.value === "string") {
+								textContent += part.value
+							}
+						}
+					} else if (typeof text.content === "string") {
+						textContent = text.content
+					}
+
+					if (textContent) {
+						tokenCount = await this.client.countTokens(textContent, this.currentRequestCancellation.token)
+					} else {
+						console.warn("Roo Code <Language Model API>: Could not extract text content from message")
+						return 0
+					}
+				}
 			} else {
 				console.warn("Roo Code <Language Model API>: Invalid input type for token counting")
 				return 0
@@ -272,8 +300,23 @@ export class VsCodeLmHandler extends BaseProvider implements SingleCompletionHan
 		systemPrompt: string,
 		vsCodeLmMessages: vscode.LanguageModelChatMessage[],
 	): Promise<number> {
-		const systemTokens: number = await this.internalCountTokens(systemPrompt)
+		try {
+			// Try to count all messages together first (new API approach)
+			const allMessages = [vscode.LanguageModelChatMessage.Assistant(systemPrompt), ...vsCodeLmMessages]
 
+			// Attempt to count tokens for all messages at once
+			const totalTokens = await this.internalCountTokens(allMessages as any)
+			if (totalTokens > 0) {
+				return totalTokens
+			}
+		} catch (error) {
+			console.debug(
+				"Roo Code <Language Model API>: Batch token counting failed, falling back to individual counting",
+			)
+		}
+
+		// Fallback: count tokens individually
+		const systemTokens: number = await this.internalCountTokens(systemPrompt)
 		const messageTokens: number[] = await Promise.all(vsCodeLmMessages.map((msg) => this.internalCountTokens(msg)))
 
 		return systemTokens + messageTokens.reduce((sum: number, tokens: number): number => sum + tokens, 0)
